@@ -48,6 +48,8 @@ import java.util.Vector
  * Contact: enea.ceolini@quantactions.com
  */
 internal class Actuator private constructor() {
+    private val sessionLock = Any()
+    private val persistenceLock = Any()
     private var layerView: CustomTouchView? = null
     private var logs: Vector<EntryLog> = Vector()
     private var startTime: Long = 0
@@ -65,6 +67,8 @@ internal class Actuator private constructor() {
     companion object {
         @Volatile
         private var INSTANCE: Actuator? = null
+
+        internal fun getInstanceOrNull(): Actuator? = INSTANCE
 
         /**
          * Retrieves the default singleton instance of [QA].
@@ -305,155 +309,208 @@ internal class Actuator private constructor() {
     }
 
     fun startSession(time: Long) {
-        startTime = time
-        logs = Vector()
+        synchronized(sessionLock) {
+            if (logs.isEmpty()) {
+                startTime = time
+            } else {
+                // Preserve taps already captured between screen wake and delayed ACTION_SCREEN_ON
+                val earliestTap = logs.first().timeStamp
+                startTime = if (startTime == 0L) {
+                    minOf(time, earliestTap)
+                } else {
+                    minOf(startTime, time, earliestTap)
+                }
+            }
+        }
+    }
+
+    /**
+     * Ensures an active session has a valid [startTime] immediately (e.g. when starting or resuming
+     * data collection while the screen is already ON, before any ACTION_SCREEN_ON broadcast fires).
+     */
+    fun ensureSessionStarted(time: Long = System.currentTimeMillis()) {
+        synchronized(sessionLock) {
+            if (startTime == 0L) {
+                startTime = time
+            }
+        }
+    }
+
+    internal fun hasPendingTaps(): Boolean = synchronized(sessionLock) { logs.isNotEmpty() }
+
+    /**
+     * Waits for any in-flight [saveSession] persistence transaction to complete so callers
+     * immediately querying Room (e.g. [QA.getTapsAndAppsInTimeWindow]) observe the saved session.
+     */
+    internal fun awaitPendingSave() {
+        synchronized(persistenceLock) {
+            // Acquiring and releasing persistenceLock guarantees any active saveSession has committed.
+        }
     }
 
     class AppUsageEvent(var packageName: String, var eventTime: Long)
 
     @DelicateCoroutinesApi
-    suspend fun saveSession(timeStop: Long, context: Context) {
-
-        val tic = Instant.now().toEpochMilli()
-
-        // query usage events from 1 second before start to 30 ms after stop
-        val usageEvents: UsageEvents = usm.queryEvents(startTime - 1000, timeStop + 30)
-
-        val recentAppUsages: MutableList<AppUsageEvent> =
-            java.util.ArrayList<AppUsageEvent>()
-
-        // go through every event and filter in only the activity resumed event i.e. app becoming
-        // visible
-        val event = UsageEvents.Event()
-        while (usageEvents.hasNextEvent()) {
-            usageEvents.getNextEvent(event)
-            if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
-                recentAppUsages.add(
-                    AppUsageEvent(
-                        event.packageName,
-                        event.timeStamp
-                    )
-                )
+    suspend fun saveSession(timeStop: Long, context: Context, skipIfEmpty: Boolean = false) {
+        synchronized(persistenceLock) {
+            val snapshotLogs: List<EntryLog>
+            val snapshotStartTime: Long
+            synchronized(sessionLock) {
+                if (skipIfEmpty && logs.isEmpty()) {
+                    startTime = 0L
+                    return
+                }
+                snapshotLogs = ArrayList(logs)
+                snapshotStartTime = startTime
+                logs = Vector()
+                startTime = 0L
             }
-        }
 
-        // add the stop event to make sure the taps after the last activity resume event can be
-        // assigned correctly
-        recentAppUsages.add(AppUsageEvent(
-            "NULL",
-            timeStop
-        ))
+            val tic = Instant.now().toEpochMilli()
 
-        // Sort the list by event time
-        recentAppUsages.sortWith { o1, o2 ->
-            o1.eventTime.compareTo(o2.eventTime)
-        }
-
-        val nEvents = recentAppUsages.size
-
-        var tapsCounter = 0
-        val nTaps = logs.size
-
-        for (i in 0 until nEvents - 1) {
-            val thisEvent = recentAppUsages[i]
-            val nextEventTime = recentAppUsages[i + 1].eventTime
-
-            while (tapsCounter < nTaps && logs[tapsCounter].timeStamp < nextEventTime) {
-                logs[tapsCounter].top3[0] = thisEvent.packageName
-                tapsCounter++
+            val effectiveStartTime = when {
+                snapshotStartTime > 0L && snapshotLogs.isNotEmpty() -> minOf(snapshotStartTime, snapshotLogs.first().timeStamp)
+                snapshotStartTime > 0L -> snapshotStartTime
+                snapshotLogs.isNotEmpty() -> snapshotLogs.first().timeStamp
+                else -> timeStop
             }
-        }
+            val effectiveTimeStop = if (snapshotLogs.isNotEmpty()) {
+                maxOf(timeStop, snapshotLogs.last().timeStamp)
+            } else {
+                maxOf(timeStop, effectiveStartTime)
+            }
 
-        //BATTERY
-        val intentFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val batteryStatus = context.registerReceiver(null, intentFilter)
-
-        // Are we charging / charged?
-        var status = -1
-        if (batteryStatus != null) {
-            status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-        }
-        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                status == BatteryManager.BATTERY_STATUS_FULL
-
-        // How are we charging?
-        var charging = 0
-        if (null != batteryStatus) {
-            val chargePlug = batteryStatus.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
-            val usbCharge = chargePlug == BatteryManager.BATTERY_PLUGGED_USB
-            val acCharge = chargePlug == BatteryManager.BATTERY_PLUGGED_AC
-            if (isCharging && usbCharge) charging = 1
-            if (isCharging && acCharge) charging = 2
-        }
-
-        try {
-
-            val currentList = mvpDao.getListOfApps().toMutableList()
-
-            val allAppIds0 = ArrayList<Int>()
-            val allAppIds1 = ArrayList<Int>()
-            val allAppIds2 = ArrayList<Int>()
-            val allTaps = ArrayList<Long>()
-            val allOrient = ArrayList<Int>()
-
-            // this logs!! is unsafe
-            logs.map { entry ->
-                val currentCodes = entry.top3.map { app ->
-                    val appId = currentList.find { it.appName == app }?.id
-                    if (appId != null) {
-                        appId
-                    } else {
-                        val newId = putAppInDB(app)
-                        currentList.add(CodeOfApp(newId, app, 0))
-                        newId
+            val recentAppUsages: MutableList<AppUsageEvent> = java.util.ArrayList()
+            try {
+                // Query usage events from 1 second before start to 30 ms after stop (clamped >= 0)
+                val queryStart = maxOf(0L, effectiveStartTime - 1000L)
+                val usageEvents: UsageEvents? = usm.queryEvents(queryStart, effectiveTimeStop + 30L)
+                if (usageEvents != null) {
+                    val event = UsageEvents.Event()
+                    while (usageEvents.hasNextEvent()) {
+                        usageEvents.getNextEvent(event)
+                        if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                            recentAppUsages.add(
+                                AppUsageEvent(
+                                    event.packageName,
+                                    event.timeStamp
+                                )
+                            )
+                        }
                     }
                 }
-                allAppIds0.add(currentCodes[0])
-                allAppIds1.add(currentCodes[1])
-                allAppIds2.add(currentCodes[2])
-                allTaps.add(entry.timeStamp)
-                allOrient.add(if (entry.orientation == "P") 1 else 0)
+            } catch (e: Exception) {
+                Timber.w(e, "Failed to query UsageEvents during saveSession; continuing with tap persistence")
             }
 
-            val tapsSession = allTaps.size
-
-            val startTime2 = if (startTime == 0L) {
-                if (allTaps.size > 0) {
-                    allTaps[0]
-                } else {
-                    timeStop
-                }
-            } else startTime
-
-            mvpDao.insertOrUpdateTapDataParsed(
-                TapDataParsed(
-                    0,
-                    allTaps.toString(),
-                    startTime2,
-                    timeStop,
-                    allOrient.toString(),
-                    allAppIds0.toString(),
-                    allAppIds1.toString(),
-                    allAppIds2.toString(),
-                    tapsSession + 0L,
-                    if (tapsSession > 1) allTaps.last() - allTaps.first() else 0L,
-                    timeZone,
-                    "$charging",
-                    0
+            // Add the stop event to make sure taps after the last activity resume event can be assigned
+            recentAppUsages.add(
+                AppUsageEvent(
+                    "NULL",
+                    effectiveTimeStop + 1L
                 )
             )
 
-            addTapsDB(allTaps, allTaps.speed())
-            logs = Vector()
-        } catch (e: Exception) {
-            try {
-                FirebaseCrashlytics.getInstance().recordException(e)
-            } catch (ex: java.lang.Exception) {
-                Timber.e("App does not integrate Firebase, cannot send crash!")
+            // Sort the list by event time
+            recentAppUsages.sortWith { o1, o2 ->
+                o1.eventTime.compareTo(o2.eventTime)
             }
-            e.printStackTrace()
+
+            val nEvents = recentAppUsages.size
+
+            var tapsCounter = 0
+            val nTaps = snapshotLogs.size
+
+            for (i in 0 until nEvents - 1) {
+                val thisEvent = recentAppUsages[i]
+                val nextEventTime = recentAppUsages[i + 1].eventTime
+
+                while (tapsCounter < nTaps && snapshotLogs[tapsCounter].timeStamp < nextEventTime) {
+                    snapshotLogs[tapsCounter].top3[0] = thisEvent.packageName
+                    tapsCounter++
+                }
+            }
+
+            // BATTERY
+            val intentFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            val batteryStatus = context.registerReceiver(null, intentFilter)
+
+            // Are we charging / charged?
+            var status = -1
+            if (batteryStatus != null) {
+                status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            }
+            val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+
+            // How are we charging?
+            var charging = 0
+            if (null != batteryStatus) {
+                val chargePlug = batteryStatus.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
+                val usbCharge = chargePlug == BatteryManager.BATTERY_PLUGGED_USB
+                val acCharge = chargePlug == BatteryManager.BATTERY_PLUGGED_AC
+                if (isCharging && usbCharge) charging = 1
+                if (isCharging && acCharge) charging = 2
+            }
+
+            try {
+                val currentList = mvpDao.getListOfApps().toMutableList()
+
+                val allAppIds0 = ArrayList<Int>()
+                val allAppIds1 = ArrayList<Int>()
+                val allAppIds2 = ArrayList<Int>()
+                val allTaps = ArrayList<Long>()
+                val allOrient = ArrayList<Int>()
+
+                snapshotLogs.forEach { entry ->
+                    val currentCodes = entry.top3.map { app ->
+                        val appId = currentList.find { it.appName == app }?.id
+                        if (appId != null) {
+                            appId
+                        } else {
+                            val newId = putAppInDB(app)
+                            currentList.add(CodeOfApp(newId, app, 0))
+                            newId
+                        }
+                    }
+                    allAppIds0.add(currentCodes[0])
+                    allAppIds1.add(currentCodes[1])
+                    allAppIds2.add(currentCodes[2])
+                    allTaps.add(entry.timeStamp)
+                    allOrient.add(if (entry.orientation == "P") 1 else 0)
+                }
+
+                val tapsSession = allTaps.size
+
+                mvpDao.insertOrUpdateTapDataParsed(
+                    TapDataParsed(
+                        0,
+                        allTaps.toString(),
+                        effectiveStartTime,
+                        effectiveTimeStop,
+                        allOrient.toString(),
+                        allAppIds0.toString(),
+                        allAppIds1.toString(),
+                        allAppIds2.toString(),
+                        tapsSession + 0L,
+                        if (tapsSession > 1) allTaps.last() - allTaps.first() else 0L,
+                        timeZone,
+                        "$charging",
+                        0
+                    )
+                )
+
+                addTapsDB(allTaps, allTaps.speed())
+            } catch (e: Exception) {
+                try {
+                    FirebaseCrashlytics.getInstance().recordException(e)
+                } catch (ex: java.lang.Exception) {
+                    Timber.e("App does not integrate Firebase, cannot send crash!")
+                }
+                e.printStackTrace()
+            }
+            Log.i("ReadingService", "Saving session: ${Instant.now().toEpochMilli() - tic} ms (${snapshotLogs.size} taps)")
         }
-        Log.i("ReadingService","Saving session: ${Instant.now().toEpochMilli() - tic} ms")
     }
 
     private val timeZone: String
@@ -527,6 +584,19 @@ internal class Actuator private constructor() {
         return mvpDao.insertOrUpdateAppCode(listOf(CodeOfApp(0, appName, 0)))[0].toInt()
     }
 
+    internal fun recordTap(time: Long, context: Context) {
+        synchronized(sessionLock) {
+            if (startTime == 0L) {
+                startTime = time
+            }
+            logs.add(
+                EntryLog(
+                    time, arrayOf("NULL", "NULL", "NULL"), context
+                )
+            )
+        }
+    }
+
     private inner class CustomTouchView  // This is the special view that listen for all the taps happening on the screen.
     // Starting from Honey Comb is not possible to get information about position,size,etc of a
     // tap that happened outside of the view itself. This is a security measure to avoid Tap-jacking.
@@ -558,11 +628,7 @@ internal class Actuator private constructor() {
         override fun onTouchEvent(event: MotionEvent): Boolean {
             super.onTouchEvent(event)
             val time = Instant.now().toEpochMilli()
-            logs.add(
-                EntryLog(
-                    time, arrayOf("NULL", "NULL", "NULL"), context
-                )
-            )
+            recordTap(time, context)
             if (!ReadingsService.isServiceRunning) {
                 context?.applicationContext?.let { appContext ->
                     pendingServiceStart = false
