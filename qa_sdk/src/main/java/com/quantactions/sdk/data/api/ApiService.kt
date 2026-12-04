@@ -508,6 +508,7 @@ interface ApiService {
             apiKey: String,
             tokenAuthenticator: TokenAuthenticator,
             cookieJar: UvCookieJar,
+            baseUrl: String = BASE_URL,
         ): ApiService {
             val logger =
 //                HttpLoggingInterceptor().apply { level = HttpLoggingInterceptor.Level.BODY }
@@ -541,7 +542,7 @@ interface ApiService {
                 .build()
 
             return Retrofit.Builder()
-                .baseUrl(BASE_URL)
+                .baseUrl(baseUrl)
                 .client(client)
                 .addCallAdapterFactory(RxJava2CallAdapterFactory.create())
                 .addCallAdapterFactory(FlowerCallAdapterFactory.create())

@@ -24,6 +24,8 @@ internal class NetworkManager private constructor(
     private var _apiService: ApiService? = null
     private var _tokenApi: TokenApi? = null
     private var currentApiKey: String? = null
+    private var currentBaseUrl: String? = null
+    internal var baseUrl: String = com.quantactions.sdk.BuildConfig.QA_API_ROUTE
 
     val apiService: ApiService
         get() = _apiService ?: synchronized(this) {
@@ -37,19 +39,20 @@ internal class NetworkManager private constructor(
 
     @Synchronized
     fun initServices(apiKey: String): NetworkManager {
-        if (apiKey == currentApiKey && _apiService != null && _tokenApi != null) {
+        if (apiKey == currentApiKey && baseUrl == currentBaseUrl && _apiService != null && _tokenApi != null) {
             return this
         }
 
         Timber.d("Initializing Network Services with API Key: ${apiKey.take(4)}...")
         
         val cookieJar = ApiService.UvCookieJar(preferences, "NetworkManager")
-        val tokenApi = TokenApi.buildTokenApi(apiKey, cookieJar)
+        val tokenApi = TokenApi.buildTokenApi(apiKey, cookieJar, baseUrl)
         val authenticator = TokenAuthenticator(tokenApi, preferences, capabilitiesManager)
         
         _tokenApi = tokenApi
-        _apiService = ApiService.create(apiKey, authenticator, cookieJar)
+        _apiService = ApiService.create(apiKey, authenticator, cookieJar, baseUrl)
         currentApiKey = apiKey
+        currentBaseUrl = baseUrl
         
         return this
     }

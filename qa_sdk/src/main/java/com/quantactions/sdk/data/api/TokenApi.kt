@@ -90,10 +90,11 @@ interface TokenApi {
     companion object {
         fun buildTokenApi(
             apiKey: String,
-            cookieJar: ApiService.UvCookieJar
+            cookieJar: ApiService.UvCookieJar,
+            baseUrl: String = BuildConfig.QA_API_ROUTE
         ): TokenApi {
             return Retrofit.Builder()
-                .baseUrl(BuildConfig.QA_API_ROUTE)
+                .baseUrl(baseUrl)
                 .client(getRetrofitClient(apiKey, cookieJar))
                 .addConverterFactory(GsonConverterFactory.create())
                 .addCallAdapterFactory(RxJava2CallAdapterFactory.create())

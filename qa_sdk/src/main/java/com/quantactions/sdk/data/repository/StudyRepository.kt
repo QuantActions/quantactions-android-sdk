@@ -33,6 +33,8 @@ import com.quantactions.sdk.exceptions.QASDKException
 import com.quantactions.sdk.data.stringify
 import com.quantactions.sdk.workers.SignUpForStudyWorker
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.time.Instant
 import java.time.ZoneOffset
@@ -231,13 +233,13 @@ internal class StudyRepository(
         }
     }
 
-    suspend fun getSubscriptions(studyId: String? = null): List<Subscription> {
+    suspend fun getSubscriptions(studyId: String? = null): List<Subscription> = withContext(Dispatchers.IO) {
         val filter = mutableMapOf<String, Any>()
         filter["where"] = mapOf("deleted" to null, "withdraw" to null)
         filter["include"] = listOf(mapOf("relation" to "study", "scope" to mapOf("where" to mapOf("deleted" to null))))
 
         val response = networkManager.apiService.getParticipations(identityRepository.identityId, filter.stringify())
-        return if (response is ApiSuccessResponse) {
+        if (response is ApiSuccessResponse) {
             val results = response.body!!
             if (results.isNotEmpty()) {
                 preferences.participationId = results.first().id
