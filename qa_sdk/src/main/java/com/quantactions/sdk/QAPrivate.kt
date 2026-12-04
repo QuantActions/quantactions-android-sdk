@@ -61,6 +61,7 @@ import com.quantactions.sdk.exceptions.QASDKException
 import com.quantactions.sdk.exceptions.SDKNotInitialisedException
 import com.quantactions.sdk.workers.RegisterWorker
 import com.quantactions.sdk.workers.UpdateDeviceWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -186,6 +187,7 @@ internal class QAPrivate private constructor(
         try {
             networkManager.capabilitiesManager.fetchAndStoreCapabilities(networkManager.tokenApi)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Timber.w(e, "Could not fetch capabilities during init")
         }
 
@@ -217,6 +219,9 @@ internal class QAPrivate private constructor(
             preferences.oldToNewAPIMigrationDone = true
             // I only register the user is it is the first launch, if this fails it will be retried upon sync
             registerSpecificationsAndDevice(context)
+            if (identityId != null) {
+                fetchParticipationsSafely()
+            }
             checkAndRunService(context)
             settingUpSomeWorkers(context)
             return true
@@ -232,14 +237,19 @@ internal class QAPrivate private constructor(
             // not first time, I check for running
             checkAndRunService(context)
             settingUpSomeWorkers(context)
-            if (isDeviceRegistered()) {
-                try {
-                    studyRepository.getSubscriptions()
-                } catch (e: Exception) {
-                    Timber.w("Could not fetch participations during init: ${e.message}")
-                }
+            if (isDeviceRegistered() || preferences.isOauthActivated) {
+                fetchParticipationsSafely()
             }
             return false
+        }
+    }
+
+    private suspend fun fetchParticipationsSafely() {
+        try {
+            studyRepository.getSubscriptions()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Timber.w("Could not fetch participations during init: ${e.message}")
         }
     }
 
@@ -615,7 +625,7 @@ internal class QAPrivate private constructor(
     }
 
     suspend fun subscription(studyId: String? = null): List<Subscription> {
-        return if (isDeviceRegistered()) {
+        return if (isDeviceRegistered() || preferences.isOauthActivated) {
             studyRepository.getSubscriptions(studyId)
         } else {
             emptyList()
