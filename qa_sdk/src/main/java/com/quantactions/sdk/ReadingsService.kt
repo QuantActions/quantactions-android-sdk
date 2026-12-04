@@ -21,6 +21,7 @@ import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.annotation.RequiresApi
@@ -226,12 +227,17 @@ class ReadingsService : Service() {
      */
     @OptIn(DelicateCoroutinesApi::class)
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val isKillSignal = intent?.hasExtra("killSignal") == true
+        val isPauseSignal = intent?.hasExtra("pauseSignal") == true
+        val isStopOrPause = isKillSignal || isPauseSignal
         isServiceRunning = true
 
         getInstance(this@ReadingsService).updater.updateNotification()
 
-        // Check if is added view
-        if (Settings.canDrawOverlays(applicationContext)) addView()
+        // Check if is added view (skip when stopping/pausing)
+        if (!isStopOrPause && Settings.canDrawOverlays(applicationContext)) {
+            addView()
+        }
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -275,29 +281,47 @@ class ReadingsService : Service() {
 
         // This function is launched when an On/Off event is triggered
         if (null != intent) {
-            val screenOff: Boolean
             if (intent.hasExtra("screen_state")) {
-                screenOff = intent.getBooleanExtra("screen_state", false)
+                val screenOff = intent.getBooleanExtra("screen_state", false)
                 if (!screenOff) { // If screen is on I register the accelerometer that start recording
                     startSession(System.currentTimeMillis())
                 } else { // otherwise (if the screen goes off) I analyze the data recorded in the last session
                     scope.launch {
-                        actuator.saveSession(System.currentTimeMillis(), this@ReadingsService)
+                        actuator.saveSession(System.currentTimeMillis(), applicationContext)
                     }
+                }
+            } else if (!isStopOrPause) {
+                // Started/resumed directly (e.g. init or resumeDataCollection): if screen is already ON,
+                // start a session immediately instead of waiting for the next screen-off/screen-on cycle.
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm?.isInteractive != false) {
+                    actuator.ensureSessionStarted(System.currentTimeMillis())
                 }
             }
 
-            if (intent.hasExtra("killSignal")) {
-                stopMe()
+            if (isKillSignal) {
                 removeView()
+                scope.launch {
+                    actuator.saveSession(System.currentTimeMillis(), applicationContext, skipIfEmpty = true)
+                    stopMe()
+                }
+                return START_NOT_STICKY
             }
-            if (intent.hasExtra("pauseSignal")) {
+            if (isPauseSignal) {
                 Timber.d("Pause Signal received")
-                pauseMe()
                 removeView()
+                scope.launch {
+                    actuator.saveSession(System.currentTimeMillis(), applicationContext, skipIfEmpty = true)
+                    pauseMe()
+                }
+                return START_NOT_STICKY
             }
             return START_STICKY
         } else {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm?.isInteractive != false) {
+                actuator.ensureSessionStarted(System.currentTimeMillis())
+            }
             return START_STICKY_COMPATIBILITY
         }
     }

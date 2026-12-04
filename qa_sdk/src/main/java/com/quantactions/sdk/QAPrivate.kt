@@ -19,6 +19,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
@@ -61,11 +62,13 @@ import com.quantactions.sdk.exceptions.SDKNotInitialisedException
 import com.quantactions.sdk.workers.RegisterWorker
 import com.quantactions.sdk.workers.UpdateDeviceWorker
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import timber.log.Timber
 import java.text.SimpleDateFormat
@@ -178,6 +181,13 @@ internal class QAPrivate private constructor(
 
         preferences.apiKey = authCode
         networkManager.initServices(authCode)
+
+        // Fetch capabilities on init so feature checks (e.g. "raw") don't wait for a 401 token refresh.
+        try {
+            networkManager.capabilitiesManager.fetchAndStoreCapabilities(networkManager.tokenApi)
+        } catch (e: Exception) {
+            Timber.w(e, "Could not fetch capabilities during init")
+        }
 
         if (preferences.identityId == "") {
             preferences.identityId = identityId ?: UUID.randomUUID().toString()
@@ -479,6 +489,9 @@ internal class QAPrivate private constructor(
             throw QASDKException("You do not have access to `raw` feature. Get in contact with QuantActions to enable it for your project.")
         }
 
+        // Wait for any in-flight screen-off / pause session persistence to finish committing to Room
+        Actuator.getInstanceOrNull()?.awaitPendingSave()
+
         // Retrieve taps in the time window
         val taps = deviceRepository.getTapsInTimeWindow(startTimestamp, stopTimestamp)
 
@@ -609,11 +622,24 @@ internal class QAPrivate private constructor(
         }
     }
 
+    @OptIn(DelicateCoroutinesApi::class)
     fun stopReadingService(context: Context) {
-        val intent = Intent(context, ReadingsService::class.java)
-        intent.putExtra("killSignal", true)
+        val appContext = context.applicationContext
         preferences.isDataCollectionPaused = true
-        startForegroundServiceDirect(context, intent)
+        // Stop collecting new taps immediately and flush any taps captured since the last screen-on
+        // so an immediate getTapsAndAppsInTimeWindow() call after pauseDataCollection observes them.
+        Actuator.getInstanceOrNull()?.let { actuator ->
+            actuator.removeView(appContext)
+            if (actuator.hasPendingTaps()) {
+                runBlocking(Dispatchers.IO) {
+                    actuator.saveSession(System.currentTimeMillis(), appContext, skipIfEmpty = true)
+                }
+            } else {
+                actuator.awaitPendingSave()
+            }
+        }
+        ReadingsService.isServiceRunning = false
+        appContext.stopService(Intent(appContext, ReadingsService::class.java))
     }
 
     fun isDataCollectionRunning(context: Context): Boolean {
@@ -621,8 +647,16 @@ internal class QAPrivate private constructor(
     }
 
     fun resumeCollectionRunning(context: Context) {
+        val appContext = context.applicationContext
         preferences.isDataCollectionPaused = false
-        makeServiceForeground(context)
+        // Start collecting immediately if the screen is already ON instead of waiting for the next
+        // screen-off/screen-on cycle.
+        val actuator = Actuator.getInstance(appContext)
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm?.isInteractive != false) {
+            actuator.ensureSessionStarted(System.currentTimeMillis())
+        }
+        makeServiceForeground(appContext)
     }
 
     fun canActivity(context: Context): Boolean {
@@ -726,7 +760,9 @@ internal class QAPrivate private constructor(
         intent: Intent = Intent(context, ReadingsService::class.java)
     ): Boolean {
         val isStopOrPause = intent.hasExtra("killSignal") || intent.hasExtra("pauseSignal")
-        if ((preferences.isDataCollectionPaused || !isDeviceRegistered()) && !isStopOrPause) {
+        val isScreenOffFlush = intent.getBooleanExtra("screen_state", false) && ReadingsService.isServiceRunning
+        val bypassGates = isStopOrPause || isScreenOffFlush
+        if ((preferences.isDataCollectionPaused || !isDeviceRegistered()) && !bypassGates) {
             return false
         }
 
@@ -736,7 +772,7 @@ internal class QAPrivate private constructor(
             } else {
                 PackageManager.PERMISSION_GRANTED
             }
-        if (activityPermResult != PackageManager.PERMISSION_GRANTED && !isStopOrPause) {
+        if (activityPermResult != PackageManager.PERMISSION_GRANTED && !bypassGates) {
             Timber.tag("RESTARTER").d("PERMISSION IS NOT ENABLED WE NEED TO ASK")
             val notification = activityPermissionNotification.createNotification(
                 context,
@@ -748,9 +784,9 @@ internal class QAPrivate private constructor(
             return false
         }
 
-        // If the service is already running in foreground or we are delivering a stop/pause signal,
+        // If the service is already running in foreground or we are delivering a stop/pause/flush signal,
         // deliver the intent directly.
-        if (isStopOrPause || ReadingsService.isServiceRunning) {
+        if (bypassGates || ReadingsService.isServiceRunning) {
             return startForegroundServiceDirect(context, intent)
         }
 
@@ -772,14 +808,16 @@ internal class QAPrivate private constructor(
     ): Boolean {
         return try {
             val isStopOrPause = intent.hasExtra("killSignal") || intent.hasExtra("pauseSignal")
-            if ((!preferences.isDataCollectionPaused && isDeviceRegistered()) || isStopOrPause) {
+            val isScreenOffFlush = intent.getBooleanExtra("screen_state", false) && ReadingsService.isServiceRunning
+            val bypassGates = isStopOrPause || isScreenOffFlush
+            if ((!preferences.isDataCollectionPaused && isDeviceRegistered()) || bypassGates) {
                 val result: Int =
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION)
                     } else {
                         PackageManager.PERMISSION_GRANTED
                     }
-                if (result == PackageManager.PERMISSION_GRANTED || isStopOrPause) {
+                if (result == PackageManager.PERMISSION_GRANTED || bypassGates) {
                     ContextCompat.startForegroundService(context, intent)
                 } else {
                     Timber.tag("RESTARTER").d("PERMISSION IS NOT ENABLED WE NEED TO ASK")

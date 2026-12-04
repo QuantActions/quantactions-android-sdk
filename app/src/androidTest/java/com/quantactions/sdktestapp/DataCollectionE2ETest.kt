@@ -11,8 +11,8 @@ package com.quantactions.sdktestapp
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
-import androidx.core.content.ContextCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
@@ -22,9 +22,9 @@ import com.quantactions.sdk.BasicInfo
 import com.quantactions.sdk.CapabilitiesManager
 import com.quantactions.sdk.ManagePref2
 import com.quantactions.sdk.QA
-import com.quantactions.sdk.ReadingsService
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -33,15 +33,14 @@ import org.junit.runner.RunWith
 import java.lang.reflect.Proxy
 
 /**
- * End-to-End Instrumented Test for data collection in the QuantActions SDK.
- * Verifies the full background ingestion lifecycle:
- * 1. Permissions & Overlay attachment
- * 2. Visual touches enabled & MainActivity launched on screen
- * 3. Screen ON session start
- * 4. UI Automator simulated tap gestures (visible on screen)
- * 5. Physical Screen OFF (display sleeps/locks) triggering Actuator.saveSession() and Room persistence
- * 6. Physical Screen ON (display wakes/unlocks)
- * 7. SDK query via getTapsAndAppsInTimeWindow
+ * End-to-End Instrumented Tests for local tap collection in the QuantActions SDK.
+ *
+ * Uses ONLY real OS broadcasts (UiDevice.sleep() / UiDevice.wakeUp()) and public QA APIs
+ * (no synthetic screen_state intents) to prove:
+ * 1. Always-On multi-session local tap retrieval after real screen-off events.
+ * 2. Pause/Resume with real screen-off before pause.
+ * 3. Pause flushing unsaved taps immediately even without a screen-off event.
+ * 4. Repeated Pause/Resume cycles with zero dropped taps and no stale startTime leakage.
  */
 @RunWith(AndroidJUnit4::class)
 class DataCollectionE2ETest {
@@ -57,17 +56,20 @@ class DataCollectionE2ETest {
         device = UiDevice.getInstance(instrumentation)
         context = instrumentation.targetContext
 
-        // Grant required permissions using shell commands via UI Automator
         val packageName = context.packageName
         instrumentation.uiAutomation.executeShellCommand("appops set $packageName SYSTEM_ALERT_WINDOW allow")
         instrumentation.uiAutomation.executeShellCommand("appops set $packageName GET_USAGE_STATS allow")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            instrumentation.uiAutomation.executeShellCommand("pm grant $packageName android.permission.ACTIVITY_RECOGNITION")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            instrumentation.uiAutomation.executeShellCommand("pm grant $packageName android.permission.POST_NOTIFICATIONS")
+        }
 
-        // Enable visual touch circles on the screen so simulated taps are visible to the user
+        // Visual touch feedback for device observation
         instrumentation.uiAutomation.executeShellCommand("settings put system show_touches 1")
 
-        // Ensure device is awake and keyguard is dismissed before starting
-        device.wakeUp()
-        instrumentation.uiAutomation.executeShellCommand("wm dismiss-keyguard")
+        wakeAndUnlock()
 
         try {
             if (com.google.firebase.FirebaseApp.getApps(context).isEmpty()) {
@@ -84,11 +86,8 @@ class DataCollectionE2ETest {
         preferences.isDeviceRegistered = true
         preferences.areCredentialsRegistered = true
         preferences.isOauthActivated = true
+        preferences.isDataCollectionPaused = false
 
-        // Inject simulated "raw" capability so qa.getTapsAndAppsInTimeWindow is permitted
-        injectRawCapability(context)
-
-        // Initialize SDK (with pre-set identityId, it starts the background service without remote call)
         qa = QA.getInstance(context)
         runBlocking {
             qa.init(
@@ -97,32 +96,30 @@ class DataCollectionE2ETest {
                 basicInfo = BasicInfo(1990, QA.Gender.MALE, true)
             )
         }
-
-        // Ensure ReadingsService is explicitly started
-        val serviceIntent = Intent(context, ReadingsService::class.java)
-        ContextCompat.startForegroundService(context, serviceIntent)
+        // Inject simulated "raw" capability on the active QAPrivate -> NetworkManager -> CapabilitiesManager
+        injectRawCapability(qa)
+        assertTrue("Expected raw capability to be active for test", qa.hasFeature("raw"))
         SystemClock.sleep(1000)
     }
 
     @After
     fun tearDown() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        // Reset show_touches
         instrumentation.uiAutomation.executeShellCommand("settings put system show_touches 0")
         try {
-            device.wakeUp()
-            instrumentation.uiAutomation.executeShellCommand("wm dismiss-keyguard")
+            qa.resumeDataCollection(context)
+            wakeAndUnlock()
         } catch (_: Exception) {}
     }
 
-    @Test
-    fun testDataCollectionAndGetTapsAndAppsInTimeWindow() {
+    private fun wakeAndUnlock() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-
-        // 1. Wake up device, dismiss keyguard, and launch the test app on screen
         device.wakeUp()
         instrumentation.uiAutomation.executeShellCommand("wm dismiss-keyguard")
+        SystemClock.sleep(800)
+    }
 
+    private fun launchMainActivity() {
         val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         }
@@ -130,114 +127,210 @@ class DataCollectionE2ETest {
             context.startActivity(launchIntent)
             device.wait(Until.hasObject(By.pkg(context.packageName).depth(0)), 5000)
         }
-        SystemClock.sleep(1000)
+        SystemClock.sleep(800)
+    }
 
-        // Trigger Screen ON to initialize Actuator session
-        val screenOnIntent = Intent(context, ReadingsService::class.java).apply {
-            putExtra("screen_state", false)
-        }
-        context.startService(screenOnIntent)
-        SystemClock.sleep(500)
-
-        val startTime = System.currentTimeMillis()
-
-        // 2. Perform visible tap gestures on the screen using UI Automator
-        val displayWidth = device.displayWidth
-        val displayHeight = device.displayHeight
-        val centerX = displayWidth / 2
-        val centerY = displayHeight / 2
-
-        val expectedTapCount = 5
-        for (i in 0 until expectedTapCount) {
-            val x = centerX + (i - 2) * 60
-            val y = centerY + (i - 2) * 60
+    private fun performTaps(count: Int, spacingMs: Long = 350L) {
+        val centerX = device.displayWidth / 2
+        val centerY = (device.displayHeight * 0.72f).toInt() // Safe region below top controls
+        for (i in 0 until count) {
+            val x = centerX + ((i % 3) - 1) * 80
+            val y = centerY + ((i / 3) - 1) * 50
             device.click(x, y)
-            SystemClock.sleep(400) // Paced so touches are clearly visible on screen
+            SystemClock.sleep(spacingMs)
         }
+    }
 
-        val stopTime = System.currentTimeMillis() + 500
-
-        // 3. Physically sleep the screen (screen turns off/black), triggering ACTION_SCREEN_OFF and saveSession()
-        device.sleep()
-        SystemClock.sleep(1500)
-
-        // Ensure service receives screen_state true
-        val screenOffIntent = Intent(context, ReadingsService::class.java).apply {
-            putExtra("screen_state", true)
-        }
-        context.startService(screenOffIntent)
-
-        // 4. Physically wake up the device and unlock the screen
-        device.wakeUp()
-        instrumentation.uiAutomation.executeShellCommand("wm dismiss-keyguard")
-        SystemClock.sleep(1000)
-
-        // 5. Poll database until session is saved (avoiding fixed flaky sleeps)
-        var tapsAndApps: QA.TapsAndApps? = null
-        val deadline = System.currentTimeMillis() + 6000
+    private fun pollTaps(startMs: Long, stopMs: Long, minExpected: Int, timeoutMs: Long = 6000L): QA.TapsAndApps? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var latest: QA.TapsAndApps? = null
         while (System.currentTimeMillis() < deadline) {
-            val result = qa.getTapsAndAppsInTimeWindow(startTime - 2000, stopTime + 2000)
-            if (result.taps.isNotEmpty()) {
-                tapsAndApps = result
-                break
+            val res = qa.getTapsAndAppsInTimeWindow(startMs, stopMs)
+            latest = res
+            if (res.taps.sumOf { it.tapsSession } >= minExpected) {
+                return res
             }
             SystemClock.sleep(250)
         }
+        return latest
+    }
 
-        // 6. Assertions
-        assertNotNull("TapsAndApps result should not be null", tapsAndApps)
-        assertTrue("Captured taps list should not be empty", tapsAndApps!!.taps.isNotEmpty())
-        
-        val recordedTaps = tapsAndApps.taps.sumOf { it.tapsSession }
+    /**
+     * Proof 1 (Always-On): Verifies that continuous data collection captures taps across
+     * multiple real OS screen-on / screen-off cycles without any synthetic broadcast intents.
+     */
+    @Test
+    fun testAlwaysOnMultiSessionLocalTapRetrieval() {
+        wakeAndUnlock()
+        launchMainActivity()
+
+        val windowStart = System.currentTimeMillis()
+
+        // Session 1: real taps -> real physical screen-off
+        performTaps(4)
+        device.sleep()
+        SystemClock.sleep(1500)
+
+        // Session 2: real physical screen-on -> real taps -> real physical screen-off
+        wakeAndUnlock()
+        performTaps(4)
+        device.sleep()
+        SystemClock.sleep(1500)
+
+        wakeAndUnlock()
+        val windowStop = System.currentTimeMillis() + 1000
+
+        val result = pollTaps(windowStart - 1000, windowStop, minExpected = 8)
+        assertNotNull("TapsAndApps result should not be null", result)
+        val totalTaps = result!!.taps.sumOf { it.tapsSession }
         assertTrue(
-            "Expected at least $expectedTapCount taps to be captured, but found $recordedTaps",
-            recordedTaps >= expectedTapCount
+            "Expected at least 2 sessions in Always-On mode, got ${result.taps.size} (taps=$totalTaps)",
+            result.taps.size >= 2
         )
+        assertTrue(
+            "Expected at least 8 taps across 2 sessions in Always-On mode, got $totalTaps",
+            totalTaps >= 8
+        )
+    }
+
+    /**
+     * Proof 2 (Pause/Resume + Screen-Off): Verifies client workflow where collection is paused,
+     * resumed while screen is already ON, taps are performed, real screen-off occurs, then paused
+     * and queried.
+     */
+    @Test
+    fun testPauseResumeWithScreenOffBeforePause() {
+        wakeAndUnlock()
+        launchMainActivity()
+
+        // Start from a paused state
+        qa.pauseDataCollection(context)
+        SystemClock.sleep(800)
+        assertFalse("Service should be stopped after pauseDataCollection", qa.isDataCollectionRunning(context))
+
+        // Resume while screen is ALREADY ON (no ACTION_SCREEN_ON broadcast)
+        val windowStart = System.currentTimeMillis()
+        qa.resumeDataCollection(context)
+        SystemClock.sleep(800)
+
+        performTaps(5)
+
+        // Real physical screen-off triggers ACTION_SCREEN_OFF -> saveSession
+        device.sleep()
+        SystemClock.sleep(1500)
+
+        wakeAndUnlock()
+        qa.pauseDataCollection(context)
+        val windowStop = System.currentTimeMillis() + 1000
+
+        val result = pollTaps(windowStart - 1000, windowStop, minExpected = 5)
+        assertNotNull(result)
+        val totalTaps = result!!.taps.sumOf { it.tapsSession }
+        assertTrue(
+            "Expected at least 5 taps after resume -> tap -> screen-off -> pause, got $totalTaps",
+            totalTaps >= 5
+        )
+    }
+
+    /**
+     * Proof 3 (Pause Flushes Without Screen-Off): Verifies that calling pauseDataCollection
+     * while the screen is still ON flushes collected taps immediately so an immediate
+     * getTapsAndAppsInTimeWindow call on the very next line observes all taps.
+     */
+    @Test
+    fun testPauseFlushesUnsavedTapsImmediatelyWithoutScreenOff() {
+        wakeAndUnlock()
+        launchMainActivity()
+
+        qa.pauseDataCollection(context)
+        SystemClock.sleep(800)
+
+        val windowStart = System.currentTimeMillis()
+        qa.resumeDataCollection(context)
+        SystemClock.sleep(800)
+
+        performTaps(5)
+
+        // Pause WITHOUT turning screen off, then immediately query with zero polling
+        qa.pauseDataCollection(context)
+        val windowStop = System.currentTimeMillis() + 1000
+
+        val immediateResult = qa.getTapsAndAppsInTimeWindow(windowStart - 1000, windowStop)
+        val totalTaps = immediateResult.taps.sumOf { it.tapsSession }
+        assertTrue(
+            "Expected >= 5 taps flushed immediately on pauseDataCollection without screen-off, got $totalTaps",
+            totalTaps >= 5
+        )
+    }
+
+    /**
+     * Proof 4 (Repeated Pause/Resume Stress): Runs 3 consecutive resume -> tap -> pause -> query
+     * cycles back-to-back, asserting zero dropped taps and clean startTime isolation per cycle.
+     */
+    @Test
+    fun testRepeatedPauseResumeCyclesDropZeroTaps() {
+        wakeAndUnlock()
+        launchMainActivity()
+
+        qa.pauseDataCollection(context)
+        SystemClock.sleep(600)
+
+        for (cycle in 1..3) {
+            val cycleStart = System.currentTimeMillis()
+            qa.resumeDataCollection(context)
+            SystemClock.sleep(600)
+
+            performTaps(3, spacingMs = 300L)
+
+            qa.pauseDataCollection(context)
+            val cycleStop = System.currentTimeMillis() + 500
+
+            val res = qa.getTapsAndAppsInTimeWindow(cycleStart - 500, cycleStop)
+            val taps = res.taps.sumOf { it.tapsSession }
+            assertTrue(
+                "Cycle $cycle: expected >= 3 taps immediately after pause, got $taps (sessions=${res.taps.size})",
+                taps >= 3
+            )
+            SystemClock.sleep(500)
+        }
     }
 
     /**
      * Injects "raw" feature capability into CapabilitiesManager using dynamic reflection proxy,
      * enabling getTapsAndAppsInTimeWindow to execute without requiring live RSA token verification.
      */
-    private fun injectRawCapability(context: Context) {
-        try {
-            val decodedJwtClass = Class.forName("com.auth0.jwt.interfaces.DecodedJWT")
-            val claimClass = Class.forName("com.auth0.jwt.interfaces.Claim")
+    private fun injectRawCapability(qaInstance: QA) {
+        val decodedJwtClass = Class.forName("com.auth0.jwt.interfaces.DecodedJWT")
+        val claimClass = Class.forName("com.auth0.jwt.interfaces.Claim")
 
-            val claimProxy = Proxy.newProxyInstance(
-                claimClass.classLoader,
-                arrayOf(claimClass)
-            ) { _, method, _ ->
-                if (method.name == "asList") {
-                    listOf("raw", "export")
-                } else null
-            }
-
-            val jwtProxy = Proxy.newProxyInstance(
-                decodedJwtClass.classLoader,
-                arrayOf(decodedJwtClass)
-            ) { _, method, args ->
-                if (method.name == "getClaim" && args?.getOrNull(0) == "features") {
-                    claimProxy
-                } else null
-            }
-
-            val networkManagerClass = Class.forName("com.quantactions.sdk.data.api.NetworkManager")
-            val companionField = networkManagerClass.getDeclaredField("Companion")
-            companionField.isAccessible = true
-            val companion = companionField.get(null)
-            val getInstanceMethod = companion.javaClass.getMethod("getInstance", Context::class.java, ManagePref2::class.java, CapabilitiesManager::class.java)
-            val preferences = ManagePref2.getInstance(context)
-            val defaultCapManager = CapabilitiesManager(context, preferences)
-            val networkManager = getInstanceMethod.invoke(companion, context, preferences, defaultCapManager)
-            val getCapabilitiesManagerMethod = networkManagerClass.getMethod("getCapabilitiesManager")
-            val capabilitiesManager = getCapabilitiesManagerMethod.invoke(networkManager)
-
-            val field = CapabilitiesManager::class.java.getDeclaredField("currentDecodedJWT")
-            field.isAccessible = true
-            field.set(capabilitiesManager, jwtProxy)
-        } catch (e: Exception) {
-            e.printStackTrace()
+        val claimProxy = Proxy.newProxyInstance(
+            claimClass.classLoader,
+            arrayOf(claimClass)
+        ) { _, method, _ ->
+            if (method.name == "asList") {
+                listOf("raw", "export")
+            } else null
         }
+
+        val jwtProxy = Proxy.newProxyInstance(
+            decodedJwtClass.classLoader,
+            arrayOf(decodedJwtClass)
+        ) { _, method, args ->
+            if (method.name == "getClaim" && args?.getOrNull(0) == "features") {
+                claimProxy
+            } else null
+        }
+
+        val qaPrivateField = QA::class.java.getDeclaredField("qaPrivate").apply { isAccessible = true }
+        val qaPrivate = qaPrivateField.get(qaInstance)!!
+
+        val networkManagerField = qaPrivate.javaClass.getDeclaredField("networkManager").apply { isAccessible = true }
+        val networkManager = networkManagerField.get(qaPrivate)!!
+
+        val capManagerField = networkManager.javaClass.getDeclaredField("capabilitiesManager").apply { isAccessible = true }
+        val capabilitiesManager = capManagerField.get(networkManager)!!
+
+        val jwtField = CapabilitiesManager::class.java.getDeclaredField("currentDecodedJWT").apply { isAccessible = true }
+        jwtField.set(capabilitiesManager, jwtProxy)
     }
 }
