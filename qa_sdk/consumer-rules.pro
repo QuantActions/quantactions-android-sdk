@@ -27,9 +27,7 @@
     public <methods>;
 }
 
--keep class com.quantactions.sdk.SubscriptionIdResponse {
-    public <methods>;
-}
+-keep class com.quantactions.sdk.SubscriptionIdResponse { *; }
 
 -keep class com.quantactions.sdk.PopulationRange {
     public <methods>;
@@ -57,28 +55,28 @@
 -keep class com.quantactions.sdk.QA$Gender { *; }
 -keep class com.quantactions.sdk.QA$Flag { *; }
 
--keep class com.quantactions.sdk.data.api.adapters.SubscriptionWithQuestionnairesJsonAdapter { *; }
--keep class com.quantactions.sdk.SubscriptionIdResponse { *; }
 -keep class com.quantactions.sdk.data.entity.** { *; }
+
+# Gson-serialized cognitive test responses (no @SerializedName)
+-keep class com.quantactions.sdk.cognitivetests.pvt.PVTResponse { *; }
+-keep class com.quantactions.sdk.cognitivetests.dotmemory.DotMemoryTestResponse { *; }
+
+# Gson-serialized TokenApi / Capabilities DTOs
+-keep class com.quantactions.sdk.data.api.TokenApi$* { *; }
+-keep class com.quantactions.sdk.data.api.ApiService$CapabilitiesResponse { *; }
+
+# API response DTOs (Moshi KotlinJsonAdapterFactory fallback) and custom Moshi adapters
+-keep class com.quantactions.sdk.data.api.responses.** { *; }
+-keep class com.quantactions.sdk.data.api.adapters.** { *; }
+
+# auth0/java-jwt uses Jackson TypeReference and custom deserializers (no bundled consumer rules)
+-keep class com.fasterxml.jackson.core.type.TypeReference { *; }
+-keep class * extends com.fasterxml.jackson.core.type.TypeReference { *; }
+-keep class com.auth0.jwt.impl.** { *; }
 
 -keepattributes Signature, EnclosingMethod, InnerClasses
 
 -keep class com.quantactions.sdk.QAResponse { *; }
-
--keep,includedescriptorclasses class net.sqlcipher.** { *; }
--keep,includedescriptorclasses interface net.sqlcipher.** { *; }
--keep class net.sqlcipher.** { *; }
--keep class net.sqlcipher.database.** { *; }
-
- ############ Crashlytics ################################
- -keep class javax.inject.** { *; }
--keepattributes *Annotation*
--keep class com.crashlytics.** { *; }
--dontwarn com.crashlytics.**
--keepattributes SourceFile,LineNumberTable
-
--keep class com.google.android.gms.measurement.AppMeasurement { *; }
--keep class com.google.android.gms.measurement.AppMeasurement$OnEventListener { *; }
 
 -dontwarn java.lang.invoke.StringConcatFactory
 
@@ -118,17 +116,9 @@
 -if interface * { @retrofit2.http.* <methods>; }
 -keep,allowobfuscation interface <1>
 
--if interface * { @retrofit2.http.* <methods>; }
--keep,allowobfuscation interface <1>
-
 # Keep inherited services.
 -if interface * { @retrofit2.http.* <methods>; }
 -keep,allowobfuscation interface * extends <1>
-
-# With R8 full mode generic signatures are stripped for classes that are not
-# kept. Suspend functions are wrapped in continuations where the type argument
-# is used.
--keep,allowobfuscation,allowshrinking class kotlin.coroutines.Continuation
 
 # R8 full mode strips generic signatures from return types if not kept.
 -if interface * { @retrofit2.http.* public *** *(...); }
@@ -147,9 +137,6 @@
 # Gson specific classes
 -dontwarn sun.misc.**
 #-keep class com.google.gson.stream.** { *; }
-
-# Application classes that will be serialized/deserialized over Gson
--keep class com.google.gson.examples.android.model.** { <fields>; }
 
 # Prevent proguard from stripping interface information from TypeAdapter, TypeAdapterFactory,
 # JsonSerializer, JsonDeserializer instances (so they can be used in @JsonAdapter)
@@ -199,16 +186,6 @@
 -keepattributes Annotation, InnerClasses
 -dontnote kotlinx.serialization.AnnotationsKt
 -dontnote kotlinx.serialization.SerializationKt
-
-# Keep Serializers
-
--keep,includedescriptorclasses class com.company.package.**$$serializer { *; }
--keepclassmembers class com.company.package.** {
-    *** Companion;
-}
--keepclasseswithmembers class com.company.package.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
 
 # When kotlinx.serialization.json.JsonObjectSerializer occurs
 
