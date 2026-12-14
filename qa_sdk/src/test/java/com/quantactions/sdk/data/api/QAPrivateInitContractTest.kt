@@ -109,10 +109,12 @@ class QAPrivateInitContractTest {
         val jwt = signedCapabilitiesJwt("raw", "export")
         server.dispatcher = recordingDispatcher { req ->
             when {
-                req.path == "/flows/capabilities" ->
+                req.path == "/capabilities" ->
                     MockResponse().setResponseCode(200).setBody("""{"token":"$jwt"}""")
-                req.path?.startsWith("/flows/identities/$identityId/participations") == true ->
+                req.path?.startsWith("/me/participations") == true ->
                     MockResponse().setResponseCode(200).setBody(participationJson(participationId, "study-1"))
+                req.path?.startsWith("/healthyranges") == true ->
+                    MockResponse().setResponseCode(200).setBody("[]")
                 req.path?.contains("/questionnaires") == true ->
                     MockResponse().setResponseCode(200).setBody("[]")
                 else -> MockResponse().setResponseCode(404)
@@ -129,12 +131,12 @@ class QAPrivateInitContractTest {
         val subscriptions = qaPrivate.subscription()
         assertEquals(listOf(participationId), subscriptions.map { it.subscriptionId })
 
-        val capReq = recordedRequests.firstOrNull { it.path == "/flows/capabilities" }
-        assertTrue("Expected GET /flows/capabilities", capReq != null)
+        val capReq = recordedRequests.firstOrNull { it.path == "/capabilities" }
+        assertTrue("Expected GET /capabilities", capReq != null)
         assertEquals("api-key-raw", capReq?.getHeader("x-api-key"))
         assertTrue(
-            "Expected GET /flows/identities/$identityId/participations",
-            recordedRequests.any { it.path?.startsWith("/flows/identities/$identityId/participations") == true }
+            "Expected GET /me/participations",
+            recordedRequests.any { it.path?.startsWith("/me/participations") == true }
         )
     }
 
@@ -146,21 +148,19 @@ class QAPrivateInitContractTest {
 
         server.dispatcher = recordingDispatcher { req ->
             when {
-                req.path == "/flows/capabilities" ->
+                req.path == "/capabilities" ->
                     MockResponse().setResponseCode(200).setBody("""{"token":"$jwt"}""")
-                req.path == "/flows/identities/$identityId" ->
+                req.path == "/me" ->
                     MockResponse().setResponseCode(200).setBody(
-                        """{"identityId":"$identityId","gender":"M","yearOfBirth":1991,"selfDeclaredHealthy":true}"""
+                        """{"id":"$identityId","identityId":"$identityId","gender":"M","yearOfBirth":1991,"selfDeclaredHealthy":true}"""
                     )
-                req.path == "/flows/identities/$identityId/devices/specifications" ->
-                    MockResponse().setResponseCode(200).setBody(
-                        """{"id":"spec-1","hardwareModel":"Pixel","hardwareVendor":"Google"}"""
-                    )
-                req.path == "/flows/identities/$identityId/devices" ->
+                req.path == "/devices" ->
                     MockResponse().setResponseCode(200).setBody("""{"id":"dev-1"}""")
-                req.path?.startsWith("/flows/identities/$identityId/journals/events/types") == true ->
+                req.path?.startsWith("/me/journals/events/types") == true ->
                     MockResponse().setResponseCode(200).setBody("[]")
-                req.path?.startsWith("/flows/identities/$identityId/participations") == true ->
+                req.path?.startsWith("/healthyranges") == true ->
+                    MockResponse().setResponseCode(200).setBody("[]")
+                req.path?.startsWith("/me/participations") == true ->
                     MockResponse().setResponseCode(200).setBody(participationJson(participationId, "study-2"))
                 req.path?.contains("/questionnaires") == true ->
                     MockResponse().setResponseCode(200).setBody("[]")
@@ -183,7 +183,7 @@ class QAPrivateInitContractTest {
         assertTrue("Expected study-2 persisted in Room", qaPrivate.studyRepo.getStudies().any { it.cohortId == "study-2" })
         assertTrue(
             "Expected participations call on existing-identity first launch",
-            recordedRequests.any { it.path?.startsWith("/flows/identities/$identityId/participations") == true }
+            recordedRequests.any { it.path?.startsWith("/me/participations") == true }
         )
     }
 
@@ -192,6 +192,7 @@ class QAPrivateInitContractTest {
         val identityId = "id-offline-3"
         preferences.identityId = identityId
         preferences.password = "secret"
+        preferences.areCredentialsRegistered = true
         preferences.isOauthActivated = true
         preferences.deviceID = "dev-3"
 
@@ -199,9 +200,11 @@ class QAPrivateInitContractTest {
         val validJwt = signedCapabilitiesJwt("raw")
         server.dispatcher = recordingDispatcher { req ->
             when {
-                req.path == "/flows/capabilities" ->
+                req.path == "/capabilities" ->
                     MockResponse().setResponseCode(200).setBody("""{"token":"$validJwt"}""")
-                req.path?.startsWith("/flows/identities/$identityId/participations") == true ->
+                req.path?.startsWith("/me/participations") == true ->
+                    MockResponse().setResponseCode(200).setBody("[]")
+                req.path?.startsWith("/healthyranges") == true ->
                     MockResponse().setResponseCode(200).setBody("[]")
                 else -> MockResponse().setResponseCode(404)
             }
@@ -217,7 +220,7 @@ class QAPrivateInitContractTest {
     }
 
     @Test
-    fun tokenAuthenticatorRefreshesCapabilitiesAndRetriesOn401() = runBlocking(Dispatchers.IO) {
+    fun tokenAuthenticatorLogsInAndRetriesWithBearerTokenOn401() = runBlocking(Dispatchers.IO) {
         val identityId = "id-401-4"
         preferences.identityId = identityId
         preferences.password = "secret"
@@ -225,11 +228,10 @@ class QAPrivateInitContractTest {
         preferences.isOauthActivated = true
         preferences.saveAccessTokens(accessToken = null, refreshToken = null)
 
-        val jwt = signedCapabilitiesJwt("raw")
         var participationsAttempts = 0
         server.dispatcher = recordingDispatcher { req ->
             when {
-                req.path?.startsWith("/flows/identities/$identityId/participations") == true -> {
+                req.path?.startsWith("/me/participations") == true -> {
                     participationsAttempts += 1
                     if (participationsAttempts == 1) {
                         MockResponse().setResponseCode(401)
@@ -237,13 +239,10 @@ class QAPrivateInitContractTest {
                         MockResponse().setResponseCode(200).setBody(participationJson("part-401", "study-4"))
                     }
                 }
-                req.path == "/flows/capabilities" ->
-                    MockResponse().setResponseCode(200).setBody("""{"token":"$jwt"}""")
-                req.path == "/flows/oauth" ->
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Set-Cookie", "accessToken=fresh-access; Path=/")
-                        .addHeader("Set-Cookie", "refreshToken=fresh-refresh; Path=/")
+                req.path == "/auth/login" ->
+                    MockResponse().setResponseCode(200).setBody(
+                        """{"accessToken":"fresh-access","refreshToken":"fresh-refresh","expiresIn":3600}"""
+                    )
                 req.path?.contains("/questionnaires") == true ->
                     MockResponse().setResponseCode(200).setBody("[]")
                 else -> MockResponse().setResponseCode(404)
@@ -255,17 +254,15 @@ class QAPrivateInitContractTest {
 
         assertEquals(2, participationsAttempts)
         val participationReqs = recordedRequests.filter {
-            it.path?.startsWith("/flows/identities/$identityId/participations") == true
+            it.path?.startsWith("/me/participations") == true
         }
         assertEquals(2, participationReqs.size)
-        assertTrue(
-            "Expected retried request to carry fresh accessToken cookie",
-            participationReqs[1].getHeader("Cookie")?.contains("accessToken=fresh-access") == true
+        assertEquals(
+            "Bearer fresh-access",
+            participationReqs[1].getHeader("Authorization")
         )
-        assertTrue(qaPrivate.hasFeature("raw"))
         assertEquals("part-401", preferences.participationId)
-        assertTrue(recordedRequests.any { it.path == "/flows/capabilities" })
-        assertTrue(recordedRequests.any { it.path == "/flows/oauth" })
+        assertTrue(recordedRequests.any { it.path == "/auth/login" })
     }
 
     private fun recordingDispatcher(handler: (RecordedRequest) -> MockResponse): Dispatcher {

@@ -56,7 +56,6 @@ import com.quantactions.sdk.data.repository.JournalRepository
 import com.quantactions.sdk.data.repository.MetricRepository
 import com.quantactions.sdk.data.repository.MockRepository
 import com.quantactions.sdk.data.repository.StudyRepository
-import com.quantactions.sdk.data.stringify
 import com.quantactions.sdk.exceptions.QASDKException
 import com.quantactions.sdk.exceptions.SDKNotInitialisedException
 import com.quantactions.sdk.workers.RegisterWorker
@@ -236,19 +235,25 @@ internal class QAPrivate private constructor(
             // not first time, I check for running
             checkAndRunService(context)
             settingUpSomeWorkers(context)
-            if (isDeviceRegistered()) {
-                try {
-                    studyRepository.getSubscriptions()
-                } catch (e: Exception) {
-                    Timber.w("Could not fetch participations during init: ${e.message}")
-                }
+            if (isDeviceRegistered() || preferences.areCredentialsRegistered) {
+                fetchParticipationsSafely()
                 try {
                     Metric.cacheAllHealthyRanges(networkManager.apiService, preferences)
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     Timber.w("Could not cache healthy ranges during init: ${e.message}")
                 }
             }
             return false
+        }
+    }
+
+    private suspend fun fetchParticipationsSafely() {
+        try {
+            studyRepository.getSubscriptions()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Timber.w("Could not fetch participations during init: ${e.message}")
         }
     }
 
@@ -611,7 +616,7 @@ internal class QAPrivate private constructor(
     }
 
     suspend fun subscription(studyId: String? = null): List<Subscription> {
-        return if (isDeviceRegistered() || preferences.isOauthActivated) {
+        return if (isDeviceRegistered() || preferences.areCredentialsRegistered) {
             studyRepository.getSubscriptions(studyId)
         } else {
             emptyList()

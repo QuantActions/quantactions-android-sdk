@@ -49,7 +49,7 @@ internal class NetworkManager private constructor(
         val authenticator = TokenAuthenticator(tokenApi, preferences, capabilitiesManager)
         
         _tokenApi = tokenApi
-        _apiService = ApiService.create(apiKey, authenticator, preferences, baseUrl)
+        _apiService = ApiService.create(apiKey, authenticator, baseUrl, preferences)
         currentApiKey = apiKey
         currentBaseUrl = baseUrl
         

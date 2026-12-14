@@ -31,7 +31,6 @@ import com.quantactions.sdk.data.entity.TimestampedEntity
 import com.quantactions.sdk.data.local.MVPRoomDatabase.Companion.getDatabase
 import com.quantactions.sdk.data.model.JournalEntry
 import com.quantactions.sdk.data.model.JournalEntryEvent
-import com.quantactions.sdk.data.stringify
 import jakarta.inject.Inject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +48,6 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
-import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 
@@ -122,7 +120,7 @@ class MockRepository @Inject constructor(
         tokenApi = TokenApi.buildTokenApi(apiKey)
         val tokenAuthenticator = TokenAuthenticator(tokenApi, preferences, capabilitiesManager)
         apiService = ApiService.create(
-            apiKey, tokenAuthenticator, preferences
+            apiKey, tokenAuthenticator, BuildConfig.QA_API_ROUTE, preferences
         )
         // This is not really needed but it is to test other journal/ranges calls
         if (!wereHealthyRangesCached) cacheHealthyRanges()
