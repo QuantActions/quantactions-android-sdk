@@ -45,12 +45,11 @@ internal class NetworkManager private constructor(
 
         Timber.d("Initializing Network Services with API Key: ${apiKey.take(4)}...")
         
-        val cookieJar = ApiService.UvCookieJar(preferences, "NetworkManager")
-        val tokenApi = TokenApi.buildTokenApi(apiKey, cookieJar, baseUrl)
+        val tokenApi = TokenApi.buildTokenApi(apiKey, baseUrl)
         val authenticator = TokenAuthenticator(tokenApi, preferences, capabilitiesManager)
         
         _tokenApi = tokenApi
-        _apiService = ApiService.create(apiKey, authenticator, cookieJar, baseUrl)
+        _apiService = ApiService.create(apiKey, authenticator, baseUrl, preferences)
         currentApiKey = apiKey
         currentBaseUrl = baseUrl
         
